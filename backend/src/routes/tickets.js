@@ -17,7 +17,8 @@ function loadSyncroUsersById(db) {
 function syncroUserKey(userId) {
   if (userId == null) return '';
   const raw = String(userId).trim();
-  if (!/^\d+$/.test(raw)) return '';
+  // Sync stores some Syncro ids as "150894.0" after a numeric round-trip.
+  if (!/^\d+(\.0+)?$/.test(raw)) return '';
   const n = Number(raw);
   if (!Number.isSafeInteger(n) || n <= 0) return '';
   return String(n);
