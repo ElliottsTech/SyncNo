@@ -55,6 +55,27 @@ function fmtMoney(n?: number | string | null) {
   return `$${v.toFixed(2)}`;
 }
 
+function textPart(v: unknown): string {
+  return typeof v === 'string' ? v.trim() : '';
+}
+
+// Syncro stores a ticket site address as an object (address1, city, …).
+// Rendering that object directly throws React error #31.
+function formatAddress(addr: unknown): string {
+  if (addr == null || addr === '') return '';
+  if (typeof addr === 'string' || typeof addr === 'number') return String(addr);
+  if (Array.isArray(addr)) return addr.map(formatAddress).filter(Boolean).join(' · ');
+  if (typeof addr !== 'object') return '';
+  const a = addr as Record<string, unknown>;
+  const street = [textPart(a.address1), textPart(a.address2)].filter(Boolean).join(', ');
+  const region = [textPart(a.state), textPart(a.zip)].filter(Boolean).join(' ');
+  const locality = [textPart(a.city), region].filter(Boolean).join(', ');
+  const name = textPart(a.name);
+  const parts = [street, locality].filter(Boolean);
+  if (name && name !== street) parts.unshift(name);
+  return parts.join(', ');
+}
+
 function priorityVariant(p?: string | null): 'danger' | 'warning' | 'default' {
   if (!p) return 'default';
   if (/^1|critical/i.test(p)) return 'danger';
@@ -165,7 +186,7 @@ export default function TicketDetail() {
   const assetIds = Array.isArray(raw?.asset_ids) ? raw.asset_ids : [];
   const signatureName = raw?.signature_name || null;
   const signatureDate = raw?.signature_date || null;
-  const address = raw?.address || embeddedCustomer?.address || null;
+  const address = formatAddress(raw?.address || embeddedCustomer?.address || null);
   const pdfUrl = raw?.pdf_url || ticket.pdf_url || null;
   const properties = raw?.properties && typeof raw.properties === 'object' ? raw.properties : {};
 
