@@ -176,7 +176,7 @@ export const ENTITIES: EntitySpec[] = [
     defaultSort: 'email',
     sorts: ['email', 'name', 'disabled', 'type', 'created_at', 'updated_at'],
     filters: ['email', 'name', 'disabled'],
-    what: 'MSP technicians/staff synced from Syncro.',
+    what: 'MSP technicians/staff synced from Syncro, plus former staff entered by hand so time entries can show a name.',
   },
   {
     entity: 'wiki_page',

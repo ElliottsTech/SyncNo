@@ -6,6 +6,23 @@ import { addDateRange } from '../lib/dateRangeFilter.js';
 
 const router = Router();
 
+function loadSyncroUsersById(db) {
+  const byId = new Map();
+  for (const row of db.prepare('SELECT id, name FROM syncro_users').all()) {
+    byId.set(String(row.id), row.name || '');
+  }
+  return byId;
+}
+
+function syncroUserKey(userId) {
+  if (userId == null) return '';
+  const raw = String(userId).trim();
+  if (!/^\d+$/.test(raw)) return '';
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) return '';
+  return String(n);
+}
+
 const ATTACHMENTS_DIR = path.resolve(process.cwd(), 'data/attachments');
 
 const MIME_BY_EXT = {
@@ -172,18 +189,29 @@ router.get('/:id/attachments', (req, res) => {
 // GET /api/tickets/:id/comments
 router.get('/:id/comments', (req, res) => {
   const db = getDb();
+  const byId = loadSyncroUsersById(db);
   const comments = db.prepare(`
     SELECT *, raw_json FROM ticket_comments WHERE ticket_id = ? ORDER BY created_at ASC
-  `).all(req.params.id);
+  `).all(req.params.id).map(comment => {
+    const key = syncroUserKey(comment.user_id);
+    if (!key || !byId.has(key)) return comment;
+    return { ...comment, syncro_user_id: Number(key) };
+  });
   res.json(comments);
 });
 
 // GET /api/tickets/:id/time_entries
 router.get('/:id/time_entries', (req, res) => {
   const db = getDb();
+  const byId = loadSyncroUsersById(db);
   const timeEntries = db.prepare(`
     SELECT *, raw_json FROM ticket_time_entries WHERE ticket_id = ? ORDER BY start_time ASC
-  `).all(req.params.id);
+  `).all(req.params.id).map(entry => {
+    const key = syncroUserKey(entry.user_id);
+    if (!key || !byId.has(key)) return entry;
+    const name = byId.get(key);
+    return { ...entry, syncro_user_id: Number(key), tech_name: name || null };
+  });
   res.json(timeEntries);
 });
 

@@ -510,7 +510,16 @@ export default function TicketDetail() {
                     </span>
                   </div>
                   <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-500">
-                    <span>Tech: {t.user_id || '—'}</span>
+                    <span>
+                      Tech:{' '}
+                      {t.syncro_user_id ? (
+                        <Link href={`/syncro_users/${t.syncro_user_id}`} className="text-blue-600 hover:underline">
+                          {t.tech_name || t.user_id}
+                        </Link>
+                      ) : (
+                        t.user_id || '—'
+                      )}
+                    </span>
                     <span title={fmtDateTime(t.start_time)}>Start: {t.start_time ? relTime(t.start_time) : '—'}</span>
                     <span title={fmtDateTime(t.end_time)}>End: {t.end_time ? relTime(t.end_time) : '—'}</span>
                   </div>
@@ -572,7 +581,11 @@ export default function TicketDetail() {
                   <div key={i} className={`border rounded p-3 ${isAutomation ? 'bg-gray-50 border-gray-200' : 'bg-white'}`}>
                     <div className="flex justify-between text-xs text-gray-500 mb-1.5">
                       <span className="flex items-center gap-2">
-                        <span className="font-medium text-gray-700">{author}</span>
+                        {c.syncro_user_id ? (
+                          <Link href={`/syncro_users/${c.syncro_user_id}`} className="font-medium text-blue-600 hover:underline">{author}</Link>
+                        ) : (
+                          <span className="font-medium text-gray-700">{author}</span>
+                        )}
                         {isAutomation && <Badge variant="default">Auto</Badge>}
                         {c.subject && !isAutomation && <span className="text-gray-500">· {c.subject}</span>}
                       </span>

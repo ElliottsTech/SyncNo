@@ -114,6 +114,13 @@ export function initDb() {
              WHERE (name IS NULL OR name = '') AND raw_json IS NOT NULL AND json_valid(raw_json)`);
   } catch (e) { /* column may already exist */ }
 
+  // Former staff entered by hand. Sync only replaces ids Syncro still returns,
+  // so a manual row for a missing id survives. A later live sync of that id
+  // inserts without this column and the default clears the flag.
+  try {
+    db.exec('ALTER TABLE syncro_users ADD COLUMN manual INTEGER NOT NULL DEFAULT 0');
+  } catch (e) { /* column may already exist, or table not created yet */ }
+
   // Reconcile stale sync_state rows on startup. A backend restart wipes the
   // in-memory AbortController for any running sync but leaves sync_state
   // with phase = 'running'/'detail' etc. Without this, the frontend's resume

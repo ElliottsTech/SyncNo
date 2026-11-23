@@ -580,7 +580,8 @@ CREATE TABLE IF NOT EXISTS syncro_users (
   created_at TEXT,
   updated_at TEXT,
   raw_json TEXT,
-  synced INTEGER DEFAULT 0
+  synced INTEGER DEFAULT 0,
+  manual INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS wiki_pages (
