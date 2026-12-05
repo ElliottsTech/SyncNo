@@ -261,6 +261,12 @@ CREATE TABLE IF NOT EXISTS product_serials (
   account_id TEXT,
   status TEXT,
   line_item_id INTEGER,
+  -- Cookie archive. po_id: NULL = not archived, 0 = archived with no PO, >0 = PO id.
+  -- history_json is the parsed serial-history payload plus the raw HTML.
+  po_id INTEGER,
+  po_synced_at TEXT,
+  history_json TEXT,
+  history_synced_at TEXT,
   created_at TEXT,
   updated_at TEXT,
   raw_json TEXT

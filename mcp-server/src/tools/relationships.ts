@@ -100,7 +100,7 @@ export function registerRelationshipTools(server: McpServer): void {
     'lookup_serial',
     {
       description:
-        'Look up an item by its serial number (case-insensitive). Returns the serial record plus linked product/ticket/invoice/estimate/asset. The input is the serial string itself, not an id.',
+        'Look up an item by its serial number (case-insensitive). Returns the serial record plus linked product, purchase orders, tickets, invoices, estimates, assets, and customers from the local archive. The input is the serial string itself, not an id.',
       inputSchema: {
         serial: z.string().describe('The serial number string to look up.'),
       },
