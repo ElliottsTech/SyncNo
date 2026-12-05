@@ -27,6 +27,7 @@
 
 import crypto from 'crypto';
 import { getSetting } from './settings.js';
+import { parseSerialHistory } from './serialHistory.js';
 
 // ─── Errors ──────────────────────────────────────────────────────────────────
 
@@ -179,15 +180,19 @@ export async function validateSessionCookie({ subdomain, cookie }) {
 // ─── Serial → PO scrape ───────────────────────────────────────────────────────
 
 /**
- * Hit the internal serial-history endpoint and extract the PO id.
+ * Hit the internal serial-history endpoint and keep the whole fragment.
  *
  * GET /products/{productId}/product_serials/history?sn={serial}
- * Returns an HTML fragment; the PO is referenced as a link to /purchase_orders/{id}.
- * Parser is intentionally a tolerant regex (per hand-off) — exact markup is
- * unverified, so a strict DOM walk would be brittle.
+ * Returns an HTML fragment. Every related record SyncNo can show (purchase
+ * order, invoice, ticket, estimate, asset, customer) is parsed out of it so
+ * the sync job can store the payload. Callers must persist `history` and
+ * `html`; this function does not write anything.
+ *
+ * A non-200 response is thrown, not treated as "no purchase order", so a
+ * transient failure is retried instead of being archived as empty.
  *
  * @param {{subdomain:string,productId:string|number,serial:string,cookie:string}} args
- * @returns {Promise<{poId:string|null,rawHtmlSnippet:string}>}
+ * @returns {Promise<{poId:string|null,history:object,html:string,rawHtmlSnippet:string}>}
  * @throws {SyncroSessionExpired} when the session is bounced (302→login / 401 / 403)
  */
 export async function findSerialPoId({ subdomain, productId, serial, cookie }) {
@@ -210,23 +215,24 @@ export async function findSerialPoId({ subdomain, productId, serial, cookie }) {
     throw new SyncroSessionExpired('Session cookie expired or unauthorized while reading serial history');
   }
 
-  // A non-redirect, non-200 here is unexpected but not session-related — treat
-  // as "no PO found" rather than crashing the serial page.
   if (res.status !== 200) {
-    return { poId: null, rawHtmlSnippet: `unexpected status ${res.status}` };
+    throw new Error(`Serial history HTTP ${res.status}`);
   }
 
   const html = await res.text().catch(() => '');
   if (!html || /\/users\/sign_in/.test(html)) {
     throw new SyncroSessionExpired('Serial-history endpoint redirected to login');
   }
+  if (/Just a moment|cf-challenge|cdn-cgi\/challenge-platform/i.test(html)) {
+    throw new SyncroSessionExpired('Cloudflare challenged the serial-history request — re-export the cookie from a logged-in browser');
+  }
 
-  // Tolerant: first /purchase_orders/{id} reference in the fragment wins.
-  // (The modal may list more than one PO for a serial's history; the first is
-  // the received-on PO per the captured UI flow.)
-  const match = html.match(/\/purchase_orders\/(\d+)/);
+  const history = parseSerialHistory(html);
+  const firstPo = history.purchase_orders[0]?.id;
   return {
-    poId: match ? match[1] : null,
+    poId: firstPo ? String(firstPo) : null,
+    history,
+    html,
     rawHtmlSnippet: html.slice(0, 200),
   };
 }
@@ -343,63 +349,3 @@ export async function fetchPoAttachments(po) {
   return attachments;
 }
 
-// ─── Orchestrator (used by the serials endpoint) ──────────────────────────────
-
-/**
- * Resolve the purchase order a serial was received on.
- *
- * Never throws — returns a result object so the serials endpoint stays 200 and
- * the serial page still renders even when the lookup fails.
- *
- * @param {{serial:{product_id:number|string,id:number|string,serial_number:string},product?:{id:number|string}|null}} ctx
- * @returns {Promise<{po:object|null,poId:string|null,reason:string,error?:string}>}
- *   reason ∈ 'ok' | 'not_configured' | 'no_product' | 'no_po' | 'expired' | 'error'
- */
-export async function resolveSerialPo(ctx) {
-  const creds = getWebSessionCredentials();
-  if (!creds) return { po: null, poId: null, reason: 'not_configured' };
-
-  const productId = ctx?.product?.id ?? ctx?.serial?.product_id;
-  if (!productId) return { po: null, poId: null, reason: 'no_product' };
-  const serial = ctx?.serial?.serial_number;
-  if (!serial) return { po: null, poId: null, reason: 'error', error: 'Serial record has no serial_number' };
-
-  let found;
-  try {
-    found = await findSerialPoId({
-      subdomain: creds.subdomain,
-      productId,
-      serial,
-      cookie: creds.cookie,
-    });
-  } catch (e) {
-    if (e instanceof SyncroSessionExpired) {
-      // The pasted cookie has expired — tell the UI to re-paste. No retry is
-      // possible without a fresh cookie (there's no auto-login path).
-      return { po: null, poId: null, reason: 'expired', error: e.message };
-    }
-    return { po: null, poId: null, reason: 'error', error: e.message };
-  }
-
-  if (!found.poId) return { po: null, poId: null, reason: 'no_po' };
-
-  // Enrich via the public API (the supported path) using the API key.
-  try {
-    const apiKey = getSetting('syncro_api_key');
-    if (!apiKey) {
-      // No API key — return what we have (just the id).
-      return { po: { id: Number(found.poId) }, poId: found.poId, reason: 'ok' };
-    }
-    const resp = await fetch(`https://${creds.subdomain}.syncromsp.com/api/v1/purchase_orders/${found.poId}`, {
-      headers: { 'Authorization': `Bearer ${apiKey}`, 'Accept': 'application/json' },
-    });
-    if (!resp.ok) {
-      return { po: { id: Number(found.poId) }, poId: found.poId, reason: 'ok', error: `PO fetch HTTP ${resp.status}` };
-    }
-    const data = await resp.json();
-    const po = data.purchase_order || data;
-    return { po, poId: found.poId, reason: 'ok' };
-  } catch (e) {
-    return { po: { id: Number(found.poId) }, poId: found.poId, reason: 'ok', error: e.message };
-  }
-}

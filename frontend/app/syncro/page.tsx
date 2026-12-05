@@ -1761,7 +1761,7 @@ export default function SyncroPage() {
                     className="bg-gray-100 border text-gray-700 px-4 py-2 rounded text-sm hover:bg-gray-200 disabled:opacity-50"
                     title={!webSessionConfigured ? 'Configure the Syncro Web Session cookie first (Config → Syncro Web Session)' : ''}
                   >
-                    {linkingPos ? 'Linking…' : 'Link Serials to POs'}
+                    {linkingPos ? 'Archiving…' : 'Archive serial history'}
                   </button>
                   {linkingPos && (
                     <button
@@ -1782,7 +1782,7 @@ export default function SyncroPage() {
                   </label>
                 </div>
                 <p className="text-xs text-gray-500 mt-1.5">
-                  Resolves the PO each serial was received on via the Syncro web session and saves it permanently to the DB. Only serials not yet linked are processed (unless &ldquo;Re-link all&rdquo;).{' '}
+                  Reads each serial&rsquo;s Syncro history page and saves the purchase order, invoices, tickets, estimates, assets, and customers into the local database. Serial pages then read only that archive. Only serials not yet archived are processed (unless &ldquo;Re-link all&rdquo;).{' '}
                   {!webSessionConfigured && (
                     <a href="/settings/config" className="text-blue-600 hover:underline">Configure the cookie first →</a>
                   )}

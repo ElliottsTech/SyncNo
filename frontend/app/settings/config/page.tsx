@@ -401,11 +401,13 @@ function ConfigPageInner() {
         defaultOpen={!webSessionStatus?.configured}
       >
         <p className="text-xs text-gray-600">
-          Used only to look up the <strong>Purchase Order</strong> a serial was received on — the
-          public API can&rsquo;t do this. Syncro&rsquo;s web app is behind Cloudflare, which blocks
-          server-side login, so instead you export a session cookie from your own browser and paste
-          it here. The backend uses that cookie to read the internal serial-history page; the PO
-          then appears on the serial detail page.
+          Used to archive a serial&rsquo;s history — the purchase order it was received on,
+          plus invoices, tickets, estimates, assets, and customers named on Syncro&rsquo;s
+          internal serial-history page. The public API does not return that purchase order.
+          Syncro&rsquo;s web app is behind Cloudflare, which blocks server-side login, so you
+          export a session cookie from your own browser and paste it here. Run
+          <strong> Archive serial history</strong> on the Sync page while the cookie is valid.
+          After that, serial pages read only the local database.
         </p>
         <details className="text-xs text-gray-600">
           <summary className="cursor-pointer text-gray-700">How to get the cookie</summary>
@@ -415,7 +417,7 @@ function ConfigPageInner() {
             <li>Copy the <code>Cookie</code> request header value, or copy all cookie pairs. The session cookie (often <code>_session_id</code> or similar) plus <code>cf_clearance</code> are what matter.</li>
             <li>Paste it below and Save, then click Test.</li>
           </ol>
-          <p className="mt-1">The cookie expires (hours-to-days). When it does, the serial page will say &ldquo;session expired&rdquo; — just re-export and re-paste.</p>
+          <p className="mt-1">The cookie expires (hours-to-days). When it does, the archive job stops and asks for a fresh cookie. Serial pages keep showing whatever was already saved.</p>
         </details>
         {webSessionStatus?.configured ? (
           <p className="text-green-600 text-sm">

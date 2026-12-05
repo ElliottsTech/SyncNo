@@ -5,6 +5,8 @@ import fs from 'fs';
 import path from 'path';
 import { getSetting, setSetting, mask, updateEnvFile } from '../lib/settings.js';
 import { getWebSessionCredentials, findSerialPoId, fetchPoAttachments, SyncroSessionExpired } from '../lib/syncroSession.js';
+import { prepareProductSerialUpsert, saveSerialHistory } from '../lib/productSerials.js';
+import { archiveMissingRelations, upsertPurchaseOrder } from '../lib/archiveEntities.js';
 
 const router = Router();
 
@@ -106,6 +108,8 @@ try {
 //   NULL = not yet looked up; 0 = looked up, no PO found; >0 = the PO id.
 try { getDb().prepare("ALTER TABLE product_serials ADD COLUMN po_id INTEGER").run(); } catch (_) {}
 try { getDb().prepare("ALTER TABLE product_serials ADD COLUMN po_synced_at TEXT").run(); } catch (_) {}
+try { getDb().prepare("ALTER TABLE product_serials ADD COLUMN history_json TEXT").run(); } catch (_) {}
+try { getDb().prepare("ALTER TABLE product_serials ADD COLUMN history_synced_at TEXT").run(); } catch (_) {}
 // Index for the PO→serials reverse lookup (PO detail page queries by po_id).
 try { getDb().prepare("CREATE INDEX IF NOT EXISTS idx_product_serials_po ON product_serials(po_id)").run(); } catch (_) {}
 try {
@@ -330,7 +334,7 @@ router.get('/last-results', (req, res) => {
       // po_attachments_syncro isn't a table — count POs with synced attachments.
       const table = ent === 'worksheet_results' ? 'tickets' : ent;
       if (ent === 'serial_po_links') {
-        const r = db.prepare('SELECT COUNT(*) as n FROM product_serials WHERE po_id > 0').get();
+        const r = db.prepare('SELECT COUNT(*) as n FROM product_serials WHERE history_synced_at IS NOT NULL').get();
         dbCount = r.n || 0;
       } else if (ent === 'po_attachments_syncro') {
         const r = db.prepare('SELECT COUNT(*) as n FROM purchase_orders WHERE attachments_synced_at IS NOT NULL').get();
@@ -665,12 +669,13 @@ router.post('/trigger', requireAdmin, async (req, res) => {
   });
 });
 
-// ─── API: Link Serials to POs (standalone batch job) ─────────────────────────
+// ─── API: Archive serial history (standalone batch job) ──────────────────────
 // A one-off maintenance job (NOT part of the entity grid / Sync All). Walks
 // every product_serials row, scrapes the serial-history endpoint with the
-// stored web-session cookie, and persists po_id. Only unlinked rows (po_id IS
-// NULL) are processed unless forceAll=true. Resumable via the detail_cursor.
-// Uses its own syncId so it can run/cancel independently of entity syncs.
+// stored web-session cookie, and persists the full payload plus related ids.
+// Only rows that have never been archived are processed unless forceAll=true.
+// A later run picks up any row still missing history_synced_at, including
+// scrapes that failed. Uses its own syncId so it can run and cancel on its own.
 
 router.post('/link-serial-pos', requireAdmin, async (req, res) => {
   const forceAll = req.query.forceAll === 'true';
@@ -2308,20 +2313,9 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
             try {
               const detailData = await fetchJson(`${baseUrl}/purchase_orders/${p.id}`, 'purchase_orders');
               const detail = detailData.purchase_order || detailData;
-              db.prepare(`
-                INSERT OR REPLACE INTO purchase_orders (id, account_subdomain, created_at, updated_at, expected_date, number, other, shipping, shipping_notes, status, total, user_id, vendor_id, location_id, due_date, paid_date, delivery_tracking, vendor, location, line_items, raw_json, synced)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-              `).run(
-                detail.id, detail.account_subdomain || '', detail.created_at || '', detail.updated_at || '',
-                detail.expected_date || '', detail.number || '',
-                detail.other || '', detail.shipping || '', detail.shipping_notes || '',
-                detail.status || '', detail.total || '', detail.user_id || '',
-                detail.vendor_id || null, detail.location_id || '',
-                detail.due_date || '', detail.paid_date || '',
-                detail.delivery_tracking || '',
-                JSON.stringify(detail.vendor || {}), JSON.stringify(detail.location || {}),
-                JSON.stringify(detail.line_items || []), JSON.stringify(detail)
-              );
+              // Upsert keeps cookie-only columns (attachments_synced_at, qbo_id).
+              // INSERT OR REPLACE deleted the row and cleared them.
+              upsertPurchaseOrder(db, detail);
               if (!existing) inserts++;
               if (detail.updated_at && detail.updated_at > (latestUpdatedAt || '')) latestUpdatedAt = detail.updated_at;
             } catch (detailErr) {
@@ -2760,10 +2754,9 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
     // Syncro returns 0 serials without a status filter — fetch each status variant separately.
     const SERIAL_STATUSES = ['reserved', 'sold', 'returned', 'in_transfer', 'breakage', 'used_in_refurb', 'in_stock'];
 
-    const insertSerial = db.prepare(`
-      INSERT OR REPLACE INTO product_serials (id, product_id, serial_number, account_id, status, line_item_id, created_at, updated_at, raw_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+    // ON CONFLICT update of the API columns only. A REPLACE here used to null
+    // po_id and history_json, dropping the cookie archive on every serial sync.
+    const upsertSerial = prepareProductSerialUpsert(db);
 
     // Iterate every (product × status) combination, paginating until an empty
     // page comes back. Syncro's serials endpoint returns no meta.total, so the
@@ -2782,13 +2775,17 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
             if (mode === 'fetch') {
               const insertMany = db.transaction((rows) => {
                 for (const s of rows) {
-                  insertSerial.run(
-                    s.id, p.id, s.serial_number || s.serial || '',
-                    String(s.account_id ?? ''), s.status || '',
-                    s.line_item_id || null,
-                    s.created_at || '', s.updated_at || '',
-                    JSON.stringify(s)
-                  );
+                  upsertSerial({
+                    id: s.id,
+                    product_id: p.id,
+                    serial_number: s.serial_number || s.serial || '',
+                    account_id: String(s.account_id ?? ''),
+                    status: s.status || '',
+                    line_item_id: s.line_item_id || null,
+                    created_at: s.created_at || '',
+                    updated_at: s.updated_at || '',
+                    raw_json: JSON.stringify(s),
+                  });
                 }
               });
               insertMany(serials);
@@ -2875,17 +2872,19 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
     }
   }
 
-  // ─── Serial → PO link (web-cookie scrape) ─────────────────────────────────
-  // Batch job: for every product_serials row not yet linked (po_id IS NULL),
-  // scrape the internal serial-history endpoint with the stored web-session
-  // cookie and persist the resolved PO id. Syncro won't always be reachable, so
-  // the link is captured once and stored permanently.
+  // ─── Serial history archive (web-cookie scrape) ────────────────────────────
+  // Batch job: for every product_serials row not yet archived, scrape the
+  // internal serial-history endpoint with the stored web-session cookie and
+  // persist the full HTML plus every related id (PO, invoice, ticket, estimate,
+  // asset, customer). Related rows missing from the local DB are fetched via
+  // the public API and inserted. Page reads never call Syncro.
   //
   // po_id semantics: NULL = not yet looked up; 0 = looked up, no PO found; >0 = PO id.
-  // The 0 sentinel prevents re-scraping serials that genuinely have no PO.
+  // history_synced_at is set in the same update, so a later product_serials
+  // upsert (which does not touch these columns) cannot drop the archive.
   //
-  // Cursor-resumable (state.detail_cursor), throttled via the global gate, and
-  // abort-aware — mirrors syncProductSerials + syncTicketDetails patterns.
+  // Throttled via the global gate and abort-aware. Resume is "rows still
+  // missing history_synced_at", so a failed scrape is retried next run.
   async function syncSerialPoLinks({ forceAll: forceAllLink } = {}) {
     emitEvent({ phase: 'serial_po_links', status: 'started' }, res);
     const state = getSyncState('serial_po_links');
@@ -2914,12 +2913,14 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
       return;
     }
 
-    // Count rows to process: unlinked (po_id IS NULL) unless forceAll re-links all.
-    const countRow = db.prepare(`SELECT COUNT(*) as cnt FROM product_serials ${forceAllLink ? '' : 'WHERE po_id IS NULL'}`).get();
+    // Rows still missing an archive. A po_id from the old job without history_json
+    // is included so the full payload gets stored on the next run.
+    const pendingSql = forceAllLink ? '' : 'WHERE po_id IS NULL OR history_synced_at IS NULL';
+    const countRow = db.prepare(`SELECT COUNT(*) as cnt FROM product_serials ${pendingSql}`).get();
     const total = countRow.cnt;
 
     if (total === 0) {
-      emitEvent({ phase: 'serial_po_links', status: 'progress', message: forceAllLink ? 'No serials to link' : 'All serials already linked — use Re-link all to refresh' }, res);
+      emitEvent({ phase: 'serial_po_links', status: 'progress', message: forceAllLink ? 'No serials to archive' : 'All serials already archived — use Re-link all to refresh' }, res);
       state.phase = 'idle';
       state.last_result_count = 0;
       state.last_result_error = null;
@@ -2933,31 +2934,20 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
     state.phase = 'detail';
     state.detail_total = total;
     state.total_to_sync = total;
-    // On a fresh (non-resume) run or forceAll, reset the cursor.
-    if (forceAllLink) {
-      state.detail_cursor = null;
-      state.detail_synced = 0;
-    }
+    // Resume is the pending filter itself (history_synced_at still null), not an
+    // id cursor. A cursor of `id > last` skipped rows whose scrape failed.
+    state.detail_cursor = null;
+    state.detail_synced = 0;
     state.last_result_error = null;
     saveSyncState(state);
 
-    const cursor = state.detail_cursor ? Number(state.detail_cursor) : null;
-    // product_serials has no deleted_at column — just filter on po_id (+ cursor).
-    // Build WHERE clause from bare conditions (no leading "AND").
-    const conds = [];
-    if (!forceAllLink) conds.push('po_id IS NULL');
-    if (cursor) conds.push('id > ?');
-    const whereStr = conds.length ? 'WHERE ' + conds.join(' AND ') : '';
-    const query = `SELECT id, product_id, serial_number FROM product_serials ${whereStr} ORDER BY id ASC`;
-    const params = cursor ? [cursor] : [];
-
-    const serials = db.prepare(query).all(...params);
+    const query = `SELECT id, product_id, serial_number FROM product_serials ${pendingSql} ORDER BY id ASC`;
+    const serials = db.prepare(query).all();
 
     let linked = 0;
     let noPo = 0;
-    let processed = state.detail_synced || 0;
+    let processed = 0;
     const errorCount = () => (results.errors || []).length;
-    const updatePo = db.prepare('UPDATE product_serials SET po_id = ?, po_synced_at = datetime(\'now\') WHERE id = ?');
     const startedAt = Date.now();
 
     // Build the structured stats payload emitted with every progress/done/error event.
@@ -2973,7 +2963,7 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
     emitEvent({
       phase: 'serial_po_links', status: 'progress',
       current: processed, total,
-      message: `Linking ${total} serial${total === 1 ? '' : 's'} to POs via web session…`,
+      message: `Archiving history for ${total} serial${total === 1 ? '' : 's'} via web session…`,
       ...linkStats(),
     }, res);
 
@@ -2983,6 +2973,7 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
         // Global rate-limit gate — this hits Syncro's web app, same pool as the API.
         await throttleRequest();
         let poId = null;
+        let historyNote = '';
         try {
           const found = await findSerialPoId({
             subdomain: creds.subdomain,
@@ -2990,11 +2981,25 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
             serial: s.serial_number,
             cookie: creds.cookie,
           });
-          poId = found.poId ? Number(found.poId) : 0;
+          poId = saveSerialHistory(db, s.id, found.history, found.html);
+          const archived = await archiveMissingRelations(db, fetchJson, baseUrl, found.history);
+          if (archived.errors.length) {
+            results.errors = results.errors || [];
+            for (const err of archived.errors) {
+              results.errors.push(`serial_po_links/${s.id} (${s.serial_number}): ${err}`);
+            }
+          }
+          const parts = [];
+          if (found.history.invoices.length) parts.push(`${found.history.invoices.length} invoice${found.history.invoices.length === 1 ? '' : 's'}`);
+          if (found.history.tickets.length) parts.push(`${found.history.tickets.length} ticket${found.history.tickets.length === 1 ? '' : 's'}`);
+          if (found.history.estimates.length) parts.push(`${found.history.estimates.length} estimate${found.history.estimates.length === 1 ? '' : 's'}`);
+          if (found.history.assets.length) parts.push(`${found.history.assets.length} asset${found.history.assets.length === 1 ? '' : 's'}`);
+          historyNote = parts.length ? ` · ${parts.join(', ')}` : '';
         } catch (e) {
           if (e instanceof SyncroSessionExpired) {
             // Cookie died mid-run — stop cleanly, preserve the cursor so a re-run
-            // (after re-pasting the cookie) resumes here.
+            // (after re-pasting the cookie) resumes here. Nothing was written for
+            // this serial, so it stays unarchived.
             state.phase = 'error';
             state.last_result_error = 'Web session cookie expired — re-paste in Config → Syncro Web Session';
             saveSyncState(state);
@@ -3008,14 +3013,13 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
             return;
           }
           // Other errors (network, unexpected status) — record the error for this
-          // row but keep going; don't write po_id so it's retried next run.
+          // row but keep going; don't write the archive so it's retried next run.
           results.errors = results.errors || [];
           results.errors.push(`serial_po_links/${s.id} (${s.serial_number}): ${e.message}`);
-          poId = null; // leave NULL → retried next run
+          poId = null;
         }
 
         if (poId !== null) {
-          updatePo.run(poId, s.id);
           if (poId > 0) linked++;
           else noPo++;
         }
@@ -3028,8 +3032,8 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
         emitEvent({
           phase: 'serial_po_links', status: 'progress',
           current: processed, total,
-          message: poId > 0 ? `${processed}/${total} — ${s.serial_number} → PO ${poId}`
-                 : poId === 0 ? `${processed}/${total} — ${s.serial_number} (no PO)`
+          message: poId > 0 ? `${processed}/${total} — ${s.serial_number} → PO ${poId}${historyNote}`
+                 : poId === 0 ? `${processed}/${total} — ${s.serial_number} (no PO)${historyNote}`
                  : `${processed}/${total} — ${s.serial_number} (error, will retry)`,
           currentRecordId: s.id,
           currentRecordName: s.serial_number,
@@ -3051,7 +3055,7 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
       emitEvent({
         phase: 'serial_po_links', status: 'done',
         count: linked,
-        message: `Linked ${linked} serial${linked === 1 ? '' : 's'} to POs · ${noPo} had no PO · ${(results.errors || []).length} error${(results.errors || []).length === 1 ? '' : 's'}`,
+        message: `Archived ${linked + noPo} serial${linked + noPo === 1 ? '' : 's'} · ${linked} with a PO · ${noPo} with no PO · ${(results.errors || []).length} error${(results.errors || []).length === 1 ? '' : 's'}`,
         ...linkStats(),
       }, res);
     } catch (e) {
