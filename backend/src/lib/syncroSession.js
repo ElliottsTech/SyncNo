@@ -27,16 +27,22 @@
 
 import crypto from 'crypto';
 import { getSetting } from './settings.js';
-import { parseSerialHistory } from './serialHistory.js';
+import { SyncroSessionExpired } from './serialHistoryFetch.js';
+
+export {
+  SyncroSessionExpired,
+  SerialHistoryRedirect,
+  serialHistoryUrls,
+  isProductEditLocation,
+  isHistoryFragment,
+  classifyHistoryResponse,
+  findSerialPoId,
+} from './serialHistoryFetch.js';
 
 // ─── Errors ──────────────────────────────────────────────────────────────────
 
 export class SyncroLoginError extends Error {
   constructor(message) { super(message); this.name = 'SyncroLoginError'; }
-}
-
-export class SyncroSessionExpired extends Error {
-  constructor(message) { super(message); this.name = 'SyncroSessionExpired'; }
 }
 
 // ─── TOTP (RFC 6238) — built-in crypto only ───────────────────────────────────
@@ -175,66 +181,6 @@ export async function validateSessionCookie({ subdomain, cookie }) {
   } catch (e) {
     return { ok: false, reason: `Network error validating cookie: ${e.message}` };
   }
-}
-
-// ─── Serial → PO scrape ───────────────────────────────────────────────────────
-
-/**
- * Hit the internal serial-history endpoint and keep the whole fragment.
- *
- * GET /products/{productId}/product_serials/history?sn={serial}
- * Returns an HTML fragment. Every related record SyncNo can show (purchase
- * order, invoice, ticket, estimate, asset, customer) is parsed out of it so
- * the sync job can store the payload. Callers must persist `history` and
- * `html`; this function does not write anything.
- *
- * A non-200 response is thrown, not treated as "no purchase order", so a
- * transient failure is retried instead of being archived as empty.
- *
- * @param {{subdomain:string,productId:string|number,serial:string,cookie:string}} args
- * @returns {Promise<{poId:string|null,history:object,html:string,rawHtmlSnippet:string}>}
- * @throws {SyncroSessionExpired} when the session is bounced (302→login / 401 / 403)
- */
-export async function findSerialPoId({ subdomain, productId, serial, cookie }) {
-  const base = `https://${subdomain}.syncromsp.com`;
-  const url = `${base}/products/${productId}/product_serials/history?sn=${encodeURIComponent(serial)}`;
-  const referer = `${base}/products/${productId}/edit?sn=${encodeURIComponent(serial)}`;
-
-  const res = await fetch(url, {
-    headers: {
-      'Cookie': cookie,
-      'Referer': referer,
-      'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      'Accept': 'text/html,*/*',
-    },
-    redirect: 'manual',
-  });
-
-  const loc = res.headers.get('location') || '';
-  if (/\/users\/sign_in/.test(loc) || res.status === 401 || res.status === 403) {
-    throw new SyncroSessionExpired('Session cookie expired or unauthorized while reading serial history');
-  }
-
-  if (res.status !== 200) {
-    throw new Error(`Serial history HTTP ${res.status}`);
-  }
-
-  const html = await res.text().catch(() => '');
-  if (!html || /\/users\/sign_in/.test(html)) {
-    throw new SyncroSessionExpired('Serial-history endpoint redirected to login');
-  }
-  if (/Just a moment|cf-challenge|cdn-cgi\/challenge-platform/i.test(html)) {
-    throw new SyncroSessionExpired('Cloudflare challenged the serial-history request — re-export the cookie from a logged-in browser');
-  }
-
-  const history = parseSerialHistory(html);
-  const firstPo = history.purchase_orders[0]?.id;
-  return {
-    poId: firstPo ? String(firstPo) : null,
-    history,
-    html,
-    rawHtmlSnippet: html.slice(0, 200),
-  };
 }
 
 // ─── PO attachments (scrape the PO show page) ─────────────────────────────────
