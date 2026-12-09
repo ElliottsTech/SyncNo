@@ -4,8 +4,9 @@ import { isDemo, demoNoop } from '../demo.js';
 import fs from 'fs';
 import path from 'path';
 import { getSetting, setSetting, mask, updateEnvFile } from '../lib/settings.js';
-import { getWebSessionCredentials, findSerialPoId, fetchPoAttachments, SyncroSessionExpired } from '../lib/syncroSession.js';
-import { prepareProductSerialUpsert, saveSerialHistory } from '../lib/productSerials.js';
+import { getWebSessionCredentials, findSerialPoId, fetchPoAttachments, SyncroSessionExpired, SerialHistoryRedirect } from '../lib/syncroSession.js';
+import { prepareProductSerialUpsert, saveSerialHistory, saveSerialHistorySkip } from '../lib/productSerials.js';
+import { LEAD_INSERT_SQL, mapLeadRow } from '../lib/leadsSync.js';
 import { archiveMissingRelations, upsertPurchaseOrder } from '../lib/archiveEntities.js';
 
 const router = Router();
@@ -105,7 +106,8 @@ try {
   db.prepare("ALTER TABLE product_serials ADD COLUMN line_item_id INTEGER").run();
 } catch (_) {}
 // Serial → PO link columns (serial_po_links sync job). po_id semantics:
-//   NULL = not yet looked up; 0 = looked up, no PO found; >0 = the PO id.
+//   NULL = not yet looked up; 0 = looked up, no PO (or a recorded skip in
+//   history_json.skip_reason); >0 = the PO id.
 try { getDb().prepare("ALTER TABLE product_serials ADD COLUMN po_id INTEGER").run(); } catch (_) {}
 try { getDb().prepare("ALTER TABLE product_serials ADD COLUMN po_synced_at TEXT").run(); } catch (_) {}
 try { getDb().prepare("ALTER TABLE product_serials ADD COLUMN history_json TEXT").run(); } catch (_) {}
@@ -2879,12 +2881,14 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
   // asset, customer). Related rows missing from the local DB are fetched via
   // the public API and inserted. Page reads never call Syncro.
   //
-  // po_id semantics: NULL = not yet looked up; 0 = looked up, no PO found; >0 = PO id.
+  // po_id semantics: NULL = not yet looked up; 0 = looked up with no PO, or a
+  // recorded skip (history_json.skip_reason); >0 = PO id.
   // history_synced_at is set in the same update, so a later product_serials
   // upsert (which does not touch these columns) cannot drop the archive.
   //
-  // Throttled via the global gate and abort-aware. Resume is "rows still
-  // missing history_synced_at", so a failed scrape is retried next run.
+  // Throttled via the global gate and abort-aware. Resume is rows still
+  // missing an archive. A network error is retried next run. A redirect to
+  // the product edit page is stored with skip_reason and is not retried.
   async function syncSerialPoLinks({ forceAll: forceAllLink } = {}) {
     emitEvent({ phase: 'serial_po_links', status: 'started' }, res);
     const state = getSyncState('serial_po_links');
@@ -2946,6 +2950,7 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
 
     let linked = 0;
     let noPo = 0;
+    let skipped = 0;
     let processed = 0;
     const errorCount = () => (results.errors || []).length;
     const startedAt = Date.now();
@@ -2957,7 +2962,7 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
       const elapsedMs = Date.now() - startedAt;
       const perRowMs = processed > 0 ? elapsedMs / processed : 0;
       const etaMs = remaining > 0 && perRowMs > 0 ? Math.round(remaining * perRowMs) : null;
-      return { linked, noPo, errors: errorCount(), remaining, etaMs, elapsedMs };
+      return { linked, noPo, skipped, errors: errorCount(), remaining, etaMs, elapsedMs };
     };
 
     emitEvent({
@@ -2974,6 +2979,7 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
         await throttleRequest();
         let poId = null;
         let historyNote = '';
+        let terminal = 'error';
         try {
           const found = await findSerialPoId({
             subdomain: creds.subdomain,
@@ -2995,6 +3001,7 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
           if (found.history.estimates.length) parts.push(`${found.history.estimates.length} estimate${found.history.estimates.length === 1 ? '' : 's'}`);
           if (found.history.assets.length) parts.push(`${found.history.assets.length} asset${found.history.assets.length === 1 ? '' : 's'}`);
           historyNote = parts.length ? ` · ${parts.join(', ')}` : '';
+          terminal = poId > 0 ? 'linked' : 'nopo';
         } catch (e) {
           if (e instanceof SyncroSessionExpired) {
             // Cookie died mid-run — stop cleanly, preserve the cursor so a re-run
@@ -3012,17 +3019,26 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
             }, res);
             return;
           }
-          // Other errors (network, unexpected status) — record the error for this
-          // row but keep going; don't write the archive so it's retried next run.
-          results.errors = results.errors || [];
-          results.errors.push(`serial_po_links/${s.id} (${s.serial_number}): ${e.message}`);
-          poId = null;
+          if (e instanceof SerialHistoryRedirect) {
+            // Syncro sent us to the product edit page. The history fragment is
+            // not available for this serial. Record that and do not retry it
+            // on the next run.
+            poId = saveSerialHistorySkip(db, s.id, e.message);
+            historyNote = '';
+            terminal = 'skip';
+          } else {
+            // Other errors (network, unexpected status) — record the error for this
+            // row but keep going; don't write the archive so it's retried next run.
+            results.errors = results.errors || [];
+            results.errors.push(`serial_po_links/${s.id} (${s.serial_number}): ${e.message}`);
+            poId = null;
+            terminal = 'error';
+          }
         }
 
-        if (poId !== null) {
-          if (poId > 0) linked++;
-          else noPo++;
-        }
+        if (terminal === 'linked') linked++;
+        else if (terminal === 'nopo') noPo++;
+        else if (terminal === 'skip') skipped++;
 
         processed++;
         state.detail_cursor = String(s.id);
@@ -3032,8 +3048,9 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
         emitEvent({
           phase: 'serial_po_links', status: 'progress',
           current: processed, total,
-          message: poId > 0 ? `${processed}/${total} — ${s.serial_number} → PO ${poId}${historyNote}`
-                 : poId === 0 ? `${processed}/${total} — ${s.serial_number} (no PO)${historyNote}`
+          message: terminal === 'linked' ? `${processed}/${total} — ${s.serial_number} → PO ${poId}${historyNote}`
+                 : terminal === 'nopo' ? `${processed}/${total} — ${s.serial_number} (no PO)${historyNote}`
+                 : terminal === 'skip' ? `${processed}/${total} — ${s.serial_number} skipped (Syncro redirected to the product edit page)`
                  : `${processed}/${total} — ${s.serial_number} (error, will retry)`,
           currentRecordId: s.id,
           currentRecordName: s.serial_number,
@@ -3051,11 +3068,11 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
       state.detail_cursor = null;
       state.detail_synced = 0;
       saveSyncState(state);
-      log('SYNC_ENTITY', `serial_po_links: linked ${linked}, no-PO ${noPo}, errors ${(results.errors || []).length}`);
+      log('SYNC_ENTITY', `serial_po_links: linked ${linked}, no-PO ${noPo}, skipped ${skipped}, errors ${(results.errors || []).length}`);
       emitEvent({
         phase: 'serial_po_links', status: 'done',
         count: linked,
-        message: `Archived ${linked + noPo} serial${linked + noPo === 1 ? '' : 's'} · ${linked} with a PO · ${noPo} with no PO · ${(results.errors || []).length} error${(results.errors || []).length === 1 ? '' : 's'}`,
+        message: `Archived ${linked + noPo + skipped} serial${linked + noPo + skipped === 1 ? '' : 's'} · ${linked} with a PO · ${noPo} with no PO · ${skipped} skipped (redirected to the product edit page) · ${(results.errors || []).length} error${(results.errors || []).length === 1 ? '' : 's'}`,
         ...linkStats(),
       }, res);
     } catch (e) {
@@ -3574,29 +3591,8 @@ async function runSync(entitiesToRun, forceAll, apiKey, subdomain, res, syncId, 
         ['New', 'Lead', 'First Contact', 'Opportunity', 'Prospect',
          'Waiting on Client', 'In Negotiation', 'Pending', 'Won', 'Lost'].join(',')
       ),
-      insertSql: `INSERT OR REPLACE INTO leads
-        (id, name, first_name, last_name, email, phone, mobile, address, city, state, zip,
-         status, customer_id, contact_id, description,
-         ticket_id, ticket_subject, ticket_description, ticket_problem_type,
-         mailbox_id, mailbox_name, business_then_name, has_attachments, message_read,
-         user_id, location_id, created_at, updated_at, raw_json, synced)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-      mapRow: r => {
-        const name = [r.first_name, r.last_name].filter(Boolean).join(' ').trim() || r.name || r.business_then_name || '';
-        return [
-          r.id, name,
-          r.first_name || '', r.last_name || '',
-          r.email || '', r.phone || '', r.mobile || '',
-          r.address || '', r.city || '', r.state || '', r.zip || '',
-          r.status || '',
-          r.customer_id || null, r.contact_id || null, r.description || '',
-          r.ticket_id || null, r.ticket_subject || '', r.ticket_description || '', r.ticket_problem_type || '',
-          r.mailbox_id || null, r.mailbox_name || '', r.business_then_name || '',
-          r.has_attachments ? 1 : 0, r.message_read ? 1 : 0,
-          r.user_id != null ? String(r.user_id) : null, r.location_id != null ? String(r.location_id) : null,
-          r.created_at || '', r.updated_at || '',
-        ];
-      },
+      insertSql: LEAD_INSERT_SQL,
+      mapRow: mapLeadRow,
     });
   }
 

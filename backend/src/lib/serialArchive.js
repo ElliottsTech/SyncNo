@@ -168,7 +168,11 @@ export function loadSerialGraph(db, serialNumber) {
 
   const realPos = purchaseOrders.filter(row => !row.missing);
   let poReason = 'not_synced';
-  if (realPos.length > 0) poReason = 'ok';
+  let poError = null;
+  if (history?.skip_reason) {
+    poReason = 'error';
+    poError = String(history.skip_reason);
+  } else if (realPos.length > 0) poReason = 'ok';
   else if (purchaseOrders.length > 0) poReason = 'missing';
   else if (serial.history_synced_at || serial.po_id === 0) poReason = 'no_po';
 
@@ -189,6 +193,6 @@ export function loadSerialGraph(db, serialNumber) {
     purchase_orders: purchaseOrders,
     customers,
     poReason,
-    poError: null,
+    poError,
   };
 }

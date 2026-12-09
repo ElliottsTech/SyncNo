@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync as Database } from 'node:sqlite';
 import { parseSerialHistory } from './serialHistory.js';
-import { prepareProductSerialUpsert, saveSerialHistory } from './productSerials.js';
+import { prepareProductSerialUpsert, saveSerialHistory, saveSerialHistorySkip } from './productSerials.js';
 import { upsertPurchaseOrder } from './archiveEntities.js';
 import { loadSerialGraph } from './serialArchive.js';
 
@@ -193,6 +193,29 @@ test('a serial with no archived history does not invent a live lookup', () => {
   assert.equal(graph.poReason, 'not_synced');
   assert.equal(graph.invoice, null);
   assert.equal(graph.ticket, null);
+});
+
+test('a redirect to the product edit page is a recorded skip, not an unarchived row', () => {
+  const db = memoryDb();
+  prepareProductSerialUpsert(db)({
+    id: 4, product_id: 9, serial_number: 'N/A - Camari', status: 'In Stock', raw_json: '{}',
+  });
+  const reason = 'Syncro redirected serial history to the product edit page (/products/9/edit)';
+  assert.equal(saveSerialHistorySkip(db, 4, reason), 0);
+
+  const pending = db.prepare(`
+    SELECT COUNT(*) AS n FROM product_serials
+    WHERE id = 4 AND (po_id IS NULL OR history_synced_at IS NULL)
+  `).get();
+  assert.equal(pending.n, 0);
+
+  const graph = loadSerialGraph(db, 'N/A - Camari');
+  assert.equal(graph.po, null);
+  assert.equal(graph.poReason, 'error');
+  assert.equal(graph.poError, reason);
+  const stored = JSON.parse(db.prepare('SELECT history_json FROM product_serials WHERE id = 4').get().history_json);
+  assert.equal(stored.skipped, true);
+  assert.equal(stored.skip_reason, reason);
 });
 
 test('archived history with no purchase order stays no_po', () => {

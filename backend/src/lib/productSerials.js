@@ -7,6 +7,8 @@
  * serial→PO link the web-session job had saved. Upsert the API fields only.
  */
 
+import { emptySerialHistory } from './serialHistory.js';
+
 const HISTORY_HTML_CAP = 500_000;
 
 export function prepareProductSerialUpsert(db) {
@@ -62,4 +64,25 @@ export function saveSerialHistory(db, serialId, history, html) {
     WHERE id = ?
   `).run(poId, JSON.stringify(stored), serialId);
   return poId;
+}
+
+/**
+ * Record a terminal skip. po_id 0 keeps the row out of the "not yet looked up"
+ * queue; history_json.skip_reason is how the serial page tells this apart
+ * from a history that was read and simply had no purchase order.
+ * @returns {number} the po_id written (always 0)
+ */
+export function saveSerialHistorySkip(db, serialId, reason) {
+  const stored = {
+    ...emptySerialHistory(),
+    skipped: true,
+    skip_reason: reason || 'Serial history was skipped',
+    html: '',
+  };
+  db.prepare(`
+    UPDATE product_serials
+    SET po_id = 0, po_synced_at = datetime('now'), history_json = ?, history_synced_at = datetime('now')
+    WHERE id = ?
+  `).run(JSON.stringify(stored), serialId);
+  return 0;
 }
