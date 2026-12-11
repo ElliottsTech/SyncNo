@@ -45,6 +45,8 @@ RUN node -e "import('puppeteer').then(p=>p.default.executablePath()).then(p=>con
 # so "Test rclone connection" fails with spawn rclone ENOENT.
 # rclone is pinned from the upstream zip. restic comes from Debian: the GitHub
 # release download stalled on the production host.
+# Build with `docker build --network=host` on the production host. apt-get update
+# stalls on the compose bridge there.
 # Not RCLONE_VERSION: rclone treats that environment name as its --version flag.
 ARG RCLONE_RELEASE=1.76.1
 RUN echo 'Acquire::ForceIPv4 "true"; Acquire::http::Timeout "20"; Acquire::Retries "2";' > /etc/apt/apt.conf.d/99net \
