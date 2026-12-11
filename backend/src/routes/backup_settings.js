@@ -9,6 +9,8 @@ import {
   loadEntraApp,
   missingEntraFields,
   renderSharePointConf,
+  rootDocumentLibraryDriveId,
+  sharePointDriveId,
   sharePointRcloneEnv,
 } from '../lib/sharepointAuth.js';
 
@@ -94,7 +96,7 @@ function prepareSharePointConf() {
   if (next !== existing) writeFileSecure(RCLONE_CONF_PATH, next);
 }
 
-function sharePointExecEnv(base = process.env) {
+async function sharePointExecEnv(base = process.env) {
   const app = loadEntraApp();
   const missing = missingEntraFields(app);
   if (missing.length) {
@@ -102,7 +104,18 @@ function sharePointExecEnv(base = process.env) {
     err.status = 400;
     throw err;
   }
-  return { ...base, ...sharePointRcloneEnv(app), RCLONE_CONFIG: RCLONE_CONF_PATH };
+  const existing = existsSync(RCLONE_CONF_PATH) ? readFileSync(RCLONE_CONF_PATH, 'utf8') : '';
+  let driveId = sharePointDriveId(existing);
+  if (!driveId) {
+    driveId = await rootDocumentLibraryDriveId(app);
+    const next = renderSharePointConf(existing, { driveId });
+    try {
+      writeFileSecure(RCLONE_CONF_PATH, next);
+    } catch {
+      // rclone still receives drive_id from the environment below.
+    }
+  }
+  return { ...base, ...sharePointRcloneEnv(app, { driveId }), RCLONE_CONFIG: RCLONE_CONF_PATH };
 }
 
 function writeFileSecure(path, text) {
@@ -198,7 +211,7 @@ router.post('/test', requireAdmin, async (req, res) => {
   if (isDemo()) return res.json({ ok: true, demo: true, output: '[DEMO] rclone connection test simulated — no real call made.' });
   try {
     prepareSharePointConf();
-    const env = sharePointExecEnv();
+    const env = await sharePointExecEnv();
     const { stdout, stderr } = await execFileP('rclone', ['lsd', `${RCLONE_REMOTE}:`], {
       env, timeout: 30000,
     });
@@ -219,7 +232,7 @@ router.post('/init', requireAdmin, async (req, res) => {
     if (!existsSync(BACKUP_ENV_PATH)) return res.status(400).json({ error: '.backup.env missing — save config first' });
     prepareSharePointConf();
     const env = parseEnv(readFileSync(BACKUP_ENV_PATH, 'utf8'));
-    const execEnv = sharePointExecEnv({ ...process.env, ...env });
+    const execEnv = await sharePointExecEnv({ ...process.env, ...env });
     if (!execEnv.RESTIC_REPOSITORY) return res.status(400).json({ error: 'RESTIC_REPOSITORY not set' });
     if (!execEnv.RESTIC_PASSWORD && !execEnv.RESTIC_PASSWORD_FILE) {
       return res.status(400).json({ error: 'RESTIC_PASSWORD not set' });
