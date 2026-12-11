@@ -603,6 +603,10 @@ function ConfigPageInner() {
         ) : (
           <p className="text-red-600 text-sm">Not configured</p>
         )}
+        <p className="text-xs text-gray-500">
+          SharePoint backup uses this same app. It needs Microsoft Graph application permission
+          Sites.ReadWrite.All with admin consent. Do not register a second app for backup.
+        </p>
         <div className="grid grid-cols-1 gap-3 pt-2 border-t">
           <Field
             label="Client ID"
