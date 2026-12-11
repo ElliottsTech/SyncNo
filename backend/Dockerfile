@@ -45,13 +45,14 @@ RUN node -e "import('puppeteer').then(p=>p.default.executablePath()).then(p=>con
 # so "Test rclone connection" fails with spawn rclone ENOENT.
 # rclone is pinned from the upstream zip. restic comes from Debian: the GitHub
 # release download stalled on the production host.
-ARG RCLONE_VERSION=1.76.1
+# Not RCLONE_VERSION: rclone treats that environment name as its --version flag.
+ARG RCLONE_RELEASE=1.76.1
 RUN apt-get update && apt-get install -y --no-install-recommends sqlite3 restic \
-    && wget -q --timeout=60 --tries=3 "https://downloads.rclone.org/v${RCLONE_VERSION}/rclone-v${RCLONE_VERSION}-linux-amd64.zip" \
-    && unzip -q "rclone-v${RCLONE_VERSION}-linux-amd64.zip" \
-    && cp "rclone-v${RCLONE_VERSION}-linux-amd64/rclone" /usr/local/bin/rclone \
+    && wget -q --timeout=60 --tries=3 "https://downloads.rclone.org/v${RCLONE_RELEASE}/rclone-v${RCLONE_RELEASE}-linux-amd64.zip" \
+    && unzip -q "rclone-v${RCLONE_RELEASE}-linux-amd64.zip" \
+    && cp "rclone-v${RCLONE_RELEASE}-linux-amd64/rclone" /usr/local/bin/rclone \
     && chmod 755 /usr/local/bin/rclone \
-    && rm -rf "rclone-v${RCLONE_VERSION}-linux-amd64.zip" "rclone-v${RCLONE_VERSION}-linux-amd64" \
+    && rm -rf "rclone-v${RCLONE_RELEASE}-linux-amd64.zip" "rclone-v${RCLONE_RELEASE}-linux-amd64" \
     && rm -rf /var/lib/apt/lists/* \
     && rclone version \
     && restic version \
