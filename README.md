@@ -191,7 +191,7 @@ Useful for public trials, sales demos, and screenshots. Leave both flags unset f
 Built-in encrypted backups via [restic](https://restic.net/) + [rclone](https://rclone.org/) to SharePoint. Configured from the UI at **Settings → Backup** (`/settings/backup`, admin only); the underlying config lives at `/api/backup-settings`.
 
 - **What gets backed up:** the SQLite DB (`backend/data/syncro.db`) and ticket attachments (`backend/data/attachments/`).
-- **Where:** restic repository on a SharePoint remote via rclone (the `sharepoint` rclone remote). Password can be supplied directly or read from a file (`RESTIC_PASSWORD_FILE`, default `/root/.restic-password`).
+- **Where:** restic repository on a SharePoint remote via rclone (the `sharepoint` rclone remote). Password can be supplied directly or read from a file (`RESTIC_PASSWORD_FILE`, default `/root/.restic-password`). SharePoint signs in with the SSO Entra app (`AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_TENANT_ID`). There is no separate backup app registration.
 - **Tunable env (all optional, sensible defaults):** `BACKUP_ENV_PATH`, `RCLONE_CONF_PATH`, `SYNCNO_ROOT`, `SYNCNO_DB`, `BACKUP_STAGE_DIR` (default `/mnt/backup-stage`).
 - **Endpoints** (all admin only): `GET /api/backup-settings` (current config), `POST /` (save), `POST /test` (validate connection), `POST /init` (init restic repo), `POST /run` (run a backup), `POST /enable-timer` (toggle scheduled runs), `GET /status`, `GET /download-json` (export JSON of all entities), `GET /download` (download a snapshot).
 
@@ -256,6 +256,7 @@ The sync page (`/syncro`) shows sync status. "Sync" pulls records updated since 
 6. Copy:
    - **Application (client) ID** → `AZURE_CLIENT_ID`
    - **Directory (tenant) ID** → `AZURE_TENANT_ID`
+7. SharePoint backup uses this same app. Add Microsoft Graph **Application** permission `Sites.ReadWrite.All` and grant admin consent. Do not create a second app registration or a second client secret for backup.
 
 ---
 

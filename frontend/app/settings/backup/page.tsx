@@ -3,11 +3,11 @@ import { useState, useEffect } from 'react';
 import { useSession } from 'next-auth/react'
 import { IS_DEMO } from '../../../app/lib/demo';
 import { useRouter } from 'next/navigation';
+import Link from 'next/link';
 import CollapsibleSection from '../../../components/CollapsibleSection';
 import { usePageTitle } from '../../../lib/usePageTitle';
 
 const API = '/api';
-const MASK = '••••••••';
 
 type EnvConfig = {
   resticRepository: string;
@@ -20,10 +20,12 @@ type EnvConfig = {
   rcloneTpslimit: string;
 };
 
-type RcloneConfig = {
+type SharePointAuth = {
+  auth: 'sso';
+  configured: boolean;
   clientId: string;
-  clientSecret: string;
   tenantId: string;
+  missing: string[];
 };
 
 type Status = {
@@ -45,7 +47,13 @@ const EMPTY_ENV: EnvConfig = {
   rcloneTpslimit: '',
 };
 
-const EMPTY_RCLONE: RcloneConfig = { clientId: '', clientSecret: '', tenantId: '' };
+const EMPTY_SHAREPOINT: SharePointAuth = {
+  auth: 'sso',
+  configured: false,
+  clientId: '',
+  tenantId: '',
+  missing: ['AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_TENANT_ID'],
+};
 
 export default function BackupSettingsPage() {
   const { data: session, status } = useSession();
@@ -53,9 +61,8 @@ export default function BackupSettingsPage() {
   usePageTitle('Backup Settings — SyncNo');
 
   const [env, setEnv] = useState<EnvConfig>(EMPTY_ENV);
-  const [rclone, setRclone] = useState<RcloneConfig>(EMPTY_RCLONE);
+  const [sharepoint, setSharepoint] = useState<SharePointAuth>(EMPTY_SHAREPOINT);
   const [envExists, setEnvExists] = useState(false);
-  const [rcloneExists, setRcloneExists] = useState(false);
   const [passwordFileExists, setPasswordFileExists] = useState(false);
   const [statusInfo, setStatusInfo] = useState<Status | null>(null);
   const [saving, setSaving] = useState(false);
@@ -79,9 +86,8 @@ export default function BackupSettingsPage() {
       if (!r.ok) throw new Error('Failed to load');
       const d = await r.json();
       if (d.env) setEnv({ ...EMPTY_ENV, ...d.env });
-      if (d.rclone) setRclone({ ...EMPTY_RCLONE, ...d.rclone });
+      if (d.sharepoint) setSharepoint({ ...EMPTY_SHAREPOINT, ...d.sharepoint });
       setEnvExists(!!d.envExists);
-      setRcloneExists(!!d.rcloneExists);
       setPasswordFileExists(!!d.passwordFileExists);
     } catch (e: any) {
       setError(e.message);
@@ -100,14 +106,10 @@ export default function BackupSettingsPage() {
     setError(null);
     setCmdResult(null);
     try {
-      const envToSend: any = { ...env };
-      if (env.resticPassword === MASK) delete envToSend.resticPassword;
-      const rcloneToSend: any = { ...rclone };
-      if (rclone.clientSecret === MASK) delete rcloneToSend.clientSecret;
       const r = await fetch(`${API}/backup-settings`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ env: envToSend, rclone: rcloneToSend }),
+        body: JSON.stringify({ env }),
       });
       if (!r.ok) {
         const d = await r.json().catch(() => ({}));
@@ -146,8 +148,8 @@ export default function BackupSettingsPage() {
     <div className="p-6 max-w-3xl mx-auto">
       <h1 className="text-2xl font-bold mb-1">Backup Settings</h1>
       <p className="text-sm text-gray-600 mb-4">
-        DR backup to SharePoint via rclone + restic. See{' '}
-        <code>docs/BACKUP.md</code> for setup prerequisites.
+        DR backup to SharePoint via rclone + restic. SharePoint signs in with the
+        Microsoft Entra app already used for SSO. See <code>docs/BACKUP.md</code>.
       </p>
 
       {statusInfo && (
@@ -176,34 +178,32 @@ export default function BackupSettingsPage() {
       )}
 
       <CollapsibleSection
-        title="SharePoint (rclone)"
+        title="SharePoint (SSO Entra app)"
         containerClassName="bg-white rounded border p-4 mb-4"
         bodyClassName="mt-3 space-y-3"
         headerClassName="w-full flex justify-between items-center text-left -mt-1"
-        defaultOpen={!rcloneExists}
+        defaultOpen={!sharepoint.configured}
       >
-        <Field
-          label="Client ID"
-          value={rclone.clientId}
-          onChange={v => setRclone({ ...rclone, clientId: v })}
-          placeholder="Azure app registration client_id"
-        />
-        <Field
-          label="Client Secret"
-          type="password"
-          value={rclone.clientSecret}
-          onChange={v => setRclone({ ...rclone, clientSecret: v })}
-          placeholder="Azure app secret"
-        />
-        <Field
-          label="Tenant ID"
-          value={rclone.tenantId}
-          onChange={v => setRclone({ ...rclone, tenantId: v })}
-          placeholder="Azure tenant_id (GUID)"
-        />
+        {sharepoint.configured ? (
+          <p className="text-sm text-green-700">Uses the Entra app configured for SSO.</p>
+        ) : (
+          <p className="text-sm text-red-700">
+            SSO Entra app is not configured
+            {sharepoint.missing.length ? ` (missing ${sharepoint.missing.join(', ')})` : ''}.
+            Set it on <Link href="/settings/config" className="underline">Settings → Config</Link>.
+            Backup does not have its own app registration.
+          </p>
+        )}
+        <dl className="text-sm grid grid-cols-[8rem_1fr] gap-y-1">
+          <dt className="text-gray-500">Client ID</dt>
+          <dd className="font-mono break-all">{sharepoint.clientId || '—'}</dd>
+          <dt className="text-gray-500">Tenant ID</dt>
+          <dd className="font-mono break-all">{sharepoint.tenantId || '—'}</dd>
+        </dl>
         <p className="text-xs text-gray-500">
-          App registration needs Microsoft Graph &gt; Application &gt; Sites.Selected (preferred) or
-          Sites.ReadWrite.All, with admin consent granted.
+          Same client id, secret, and tenant as Settings → Config
+          (<code>AZURE_CLIENT_ID</code>, <code>AZURE_CLIENT_SECRET</code>, <code>AZURE_TENANT_ID</code>).
+          The app needs Microsoft Graph application permission Sites.ReadWrite.All, with admin consent.
         </p>
       </CollapsibleSection>
 
@@ -357,8 +357,8 @@ export default function BackupSettingsPage() {
         Files written:
         <ul className="list-disc ml-5 mt-1 space-y-0.5">
           <li><code>/root/SyncNo/.backup.env</code> {envExists ? '✓' : '(not yet)'}</li>
-          <li><code>/root/.config/rclone/rclone.conf</code> {rcloneExists ? '✓' : '(not yet)'}</li>
           <li><code>{env.resticPasswordFile}</code> {passwordFileExists ? '✓' : '(not yet)'}</li>
+          <li>SharePoint client secret: the SSO app above, not a second value in rclone.conf</li>
         </ul>
       </div>
     </div>

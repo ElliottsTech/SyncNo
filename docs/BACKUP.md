@@ -15,12 +15,11 @@ Retention: 14 daily snapshots, pruned automatically.
 
 ## Secret material (out-of-band)
 
-These two files are **not** in the backup. Lose them, lose the backups:
+This file is **not** in the backup. Lose it, lose the backups:
 
 - `/root/.restic-password` — restic repo encryption key
-- `/root/.config/rclone/rclone.conf` — SharePoint SP credentials
 
-Copy both to a password manager or offline storage immediately after creation.
+SharePoint auth is the SSO Entra app (`AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_TENANT_ID` in `.env`). There is no second app registration and no second client secret in `rclone.conf`. `.env` is inside the backup; the restic password is not. Copy the restic password to a password manager or offline storage immediately after creation.
 
 ## Schedule
 
@@ -55,8 +54,8 @@ These steps are complete. Recorded here for rebuild reference.
 
 1. `apt install restic rclone sqlite3`
 2. Mount tmpfs at `/mnt/backup-stage` (3G, mode 0700) — see `/etc/fstab`
-3. Create Entra ID app registration with `Sites.Selected` or `Sites.ReadWrite.All`
-4. `/root/.config/rclone/rclone.conf` — `[sharepoint]` remote (type=onedrive)
+3. Use the existing SSO Entra app (`AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET` / `AZURE_TENANT_ID`). Grant Microsoft Graph **Application** permission `Sites.ReadWrite.All` (admin consent) on that app. Do not create a second app registration for backup.
+4. `rclone.conf` only describes the `[sharepoint]` remote (`type=onedrive`, `drive_type=documentLibrary`, `client_credentials=true`). The client id and secret are injected at runtime from the SSO app.
 5. `openssl rand -base64 32 > /root/.restic-password && chmod 600 /root/.restic-password`
 6. `cp .backup.env.example .backup.env` and edit
 7. `restic -r rclone:sharepoint:/SyncNo-Backups/syncno init`
@@ -75,7 +74,7 @@ apt install restic rclone sqlite3 docker.io docker-compose-plugin
 
 Place into:
 - `/root/.restic-password` (mode 600)
-- `/root/.config/rclone/rclone.conf`
+- The SyncNo `.env` that already holds the SSO app (`AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_TENANT_ID`)
 
 ### 2. Verify access
 
@@ -163,4 +162,4 @@ Edit `.backup.env`, uncomment `RCLONE_TRANSFERS=4` and `RCLONE_TPSLIMIT=10`. Res
 Increase tmpfs size in `/etc/fstab`, `umount` + `mount` to apply. 3G is sized for current DB (2.9G); grow if DB grows.
 
 **rclone auth failed**
-Confirm client secret hasn't expired (M365 → App registrations → Certificates & secrets). Regenerate if expired, update `rclone.conf`.
+The SharePoint remote uses the SSO Entra app. Confirm that app's client secret hasn't expired (Entra → App registrations → the SyncNo SSO app → Certificates & secrets). Regenerate it and save it as `AZURE_CLIENT_SECRET` under Settings → Config. Do not create a second app. The app also needs Microsoft Graph application permission `Sites.ReadWrite.All` with admin consent.
