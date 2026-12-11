@@ -6,6 +6,7 @@ import {
   missingEntraFields,
   parseDotEnv,
   renderSharePointConf,
+  sharePointDriveId,
   sharePointRcloneEnv,
 } from './sharepointAuth.js';
 
@@ -73,4 +74,14 @@ drive_type = documentLibrary
   assert.equal(rendered.includes('access_token'), false);
   assert.match(rendered, /\[other\][\s\S]*secret = keep-me/);
   assert.match(rendered, /\[sharepoint\]\ntype = onedrive\ndrive_type = documentLibrary\nclient_credentials = true\ndrive_id = library-1\n/);
+  assert.equal(sharePointDriveId(rendered), 'library-1');
+});
+
+test('a saved drive id is passed to rclone and fills an empty remote', () => {
+  const app = { clientId: 'file-id', clientSecret: 'file-secret', tenantId: 'file-tenant' };
+  const rclone = sharePointRcloneEnv(app, { driveId: 'library-9' });
+  assert.equal(rclone.RCLONE_CONFIG_SHAREPOINT_DRIVE_ID, 'library-9');
+  const rendered = renderSharePointConf('', { driveId: 'library-9' });
+  assert.equal(sharePointDriveId(rendered), 'library-9');
+  assert.equal(rendered.includes('file-secret'), false);
 });

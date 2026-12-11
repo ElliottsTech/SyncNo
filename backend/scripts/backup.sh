@@ -131,6 +131,20 @@ export RCLONE_CONFIG_SHAREPOINT_TENANT="$AZURE_TENANT_ID"
 export RCLONE_CONFIG_SHAREPOINT_DRIVE_TYPE=documentLibrary
 export RCLONE_CONFIG_SHAREPOINT_CLIENT_CREDENTIALS=true
 strip_sharepoint_secret "$RCLONE_CONFIG" || log "WARN: could not update $RCLONE_CONFIG; SSO env still supplies SharePoint auth"
+# Env overrides replace the remote, so a drive_id that exists only in the file is ignored.
+if [[ -f "$RCLONE_CONFIG" ]]; then
+  sharepoint_drive_id="$(awk '
+    /^\[/ { inshare = ($0 == "[sharepoint]"); next }
+    inshare && $0 ~ /^drive_id[[:space:]]*=/ {
+      sub(/^drive_id[[:space:]]*=[[:space:]]*/, "")
+      print
+      exit
+    }
+  ' "$RCLONE_CONFIG")"
+  if [[ -n "$sharepoint_drive_id" ]]; then
+    export RCLONE_CONFIG_SHAREPOINT_DRIVE_ID="$sharepoint_drive_id"
+  fi
+fi
 
 if [[ ! -f "$DB_SRC" ]]; then
   log "ERROR: DB not found at $DB_SRC"

@@ -204,6 +204,7 @@ export default function BackupSettingsPage() {
           Same client id, secret, and tenant as Settings → Config
           (<code>AZURE_CLIENT_ID</code>, <code>AZURE_CLIENT_SECRET</code>, <code>AZURE_TENANT_ID</code>).
           The app needs Microsoft Graph application permission Sites.ReadWrite.All, with admin consent.
+          If no document library is saved, the connection test uses the tenant root site's default library.
         </p>
       </CollapsibleSection>
 

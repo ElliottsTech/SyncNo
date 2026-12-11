@@ -55,7 +55,7 @@ These steps are complete. Recorded here for rebuild reference.
 1. `apt install restic rclone sqlite3`
 2. Mount tmpfs at `/mnt/backup-stage` (3G, mode 0700) — see `/etc/fstab`
 3. Use the existing SSO Entra app (`AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET` / `AZURE_TENANT_ID`). Grant Microsoft Graph **Application** permission `Sites.ReadWrite.All` (admin consent) on that app. Do not create a second app registration for backup.
-4. `rclone.conf` only describes the `[sharepoint]` remote (`type=onedrive`, `drive_type=documentLibrary`, `client_credentials=true`). The client id and secret are injected at runtime from the SSO app.
+4. `rclone.conf` only describes the `[sharepoint]` remote (`type=onedrive`, `drive_type=documentLibrary`, `client_credentials=true`, and `drive_id` when a library has been chosen). The client id and secret are injected at runtime from the SSO app. Client-credentials mode cannot browse for a library, so when `drive_id` is unset the connection test uses the tenant root site's default document library and saves that id.
 5. `openssl rand -base64 32 > /root/.restic-password && chmod 600 /root/.restic-password`
 6. `cp .backup.env.example .backup.env` and edit
 7. `restic -r rclone:sharepoint:/SyncNo-Backups/syncno init`
