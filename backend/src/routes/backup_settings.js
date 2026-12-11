@@ -1,8 +1,9 @@
 import { Router } from 'express';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync, renameSync, rmSync, symlinkSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync, renameSync, rmSync, symlinkSync, statSync, openSync, closeSync, appendFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
+import { fileURLToPath } from 'url';
 import { isDemo, demoNoop } from '../demo.js';
 import {
   entraConfigError,
@@ -17,13 +18,18 @@ import {
 const execFileP = promisify(execFile);
 const router = Router();
 
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const APP_ROOT = join(__dirname, '../..');
 const BACKUP_ENV_PATH = process.env.BACKUP_ENV_PATH || '/root/SyncNo/.backup.env';
 const RCLONE_CONF_PATH = process.env.RCLONE_CONF_PATH || '/root/.config/rclone/rclone.conf';
 const RESTIC_PASSWORD_FILE = process.env.RESTIC_PASSWORD_FILE || '/root/.restic-password';
 const SYNCNO_ROOT = process.env.SYNCNO_ROOT || '/root/SyncNo';
-const DB_SRC = process.env.SYNCNO_DB || join(SYNCNO_ROOT, 'backend/data/syncro.db');
-const ATTACH_DIR = join(SYNCNO_ROOT, 'backend/data/attachments');
+// The process database is backend/data/syncro.db ( /app/data in the image ).
+const DB_SRC = process.env.SYNCNO_DB || join(APP_ROOT, 'data/syncro.db');
+const ATTACH_DIR = process.env.SYNCNO_ATTACHMENTS || join(APP_ROOT, 'data/attachments');
 const STAGE_BASE = process.env.BACKUP_STAGE_DIR || '/mnt/backup-stage';
+const BACKUP_SCRIPT = join(APP_ROOT, 'scripts/backup.sh');
+const BACKUP_LOG = process.env.BACKUP_LOG_PATH || join(APP_ROOT, 'data/backup.log');
 const RCLONE_REMOTE = 'sharepoint';
 const MASK = '••••••••';
 
@@ -250,43 +256,140 @@ router.post('/init', requireAdmin, async (req, res) => {
   }
 });
 
-// POST /api/backup-settings/run — trigger systemd backup service now
+let backupChild = null;
+
+function backupIsRunning() {
+  return Boolean(backupChild && backupChild.exitCode === null && backupChild.signalCode === null);
+}
+
+function redactBackupOutput(text) {
+  return String(text || '')
+    .replace(/client_secret[=:][^\s"']+/gi, 'client_secret=REDACTED')
+    .replace(/RESTIC_PASSWORD[=:][^\s"']+/gi, 'RESTIC_PASSWORD=REDACTED')
+    .replace(/Bearer [A-Za-z0-9._-]+/g, 'Bearer REDACTED')
+    .replace(/eyJ[A-Za-z0-9._-]+/g, 'JWT_REDACTED');
+}
+
+function tailBackupLog() {
+  if (!existsSync(BACKUP_LOG)) return '';
+  const text = readFileSync(BACKUP_LOG, 'utf8');
+  return redactBackupOutput(text.slice(-2000));
+}
+
+async function freeBytes(dir) {
+  const { stdout } = await execFileP('df', ['-Pk', dir], { timeout: 5000 });
+  const line = stdout.trim().split('\n').at(-1) || '';
+  const kb = Number(line.trim().split(/\s+/)[3]);
+  if (!Number.isFinite(kb)) throw new Error(`could not read free space for ${dir}`);
+  return kb * 1024;
+}
+
+// POST /api/backup-settings/run — start backup.sh in this process.
+// The backend container has no systemd, so systemctl is not available.
 router.post('/run', requireAdmin, async (req, res) => {
   if (isDemo()) return demoNoop(req, res);
   try {
-    await execFileP('systemctl', ['start', 'syncno-backup.service'], { timeout: 10000 });
-    res.json({ ok: true, message: 'Backup triggered. Check journalctl -u syncno-backup.service' });
+    if (backupIsRunning()) {
+      return res.json({ ok: false, error: 'A backup is already running.', output: tailBackupLog() });
+    }
+    if (!existsSync(BACKUP_ENV_PATH)) {
+      return res.json({ ok: false, error: '.backup.env missing — save the restic repository and password on this page first' });
+    }
+    if (!existsSync(BACKUP_SCRIPT)) {
+      return res.json({ ok: false, error: `Backup script missing at ${BACKUP_SCRIPT}` });
+    }
+    if (!existsSync(DB_SRC)) {
+      return res.json({ ok: false, error: `Database not found at ${DB_SRC}` });
+    }
+    const cfg = parseEnv(readFileSync(BACKUP_ENV_PATH, 'utf8'));
+    if (!cfg.RESTIC_REPOSITORY) {
+      return res.json({ ok: false, error: 'RESTIC_REPOSITORY is empty — save the restic repository on this page first' });
+    }
+    const passwordFile = cfg.RESTIC_PASSWORD_FILE || '';
+    if (!cfg.RESTIC_PASSWORD && !(passwordFile && existsSync(passwordFile))) {
+      return res.json({ ok: false, error: 'Restic password is not set. Save a password on this page first.' });
+    }
+    const stageDir = cfg.BACKUP_STAGE_DIR || STAGE_BASE;
+    mkdirSync(stageDir, { recursive: true });
+    const dbBytes = statSync(DB_SRC).size;
+    const free = await freeBytes(stageDir);
+    if (free < dbBytes + 200 * 1024 * 1024) {
+      const needGb = Math.ceil((dbBytes + 200 * 1024 * 1024) / 1e9);
+      return res.json({
+        ok: false,
+        error: `Not enough free space in ${stageDir} to snapshot the database (about ${needGb}GB free is required).`,
+      });
+    }
+
+    const execEnv = await sharePointExecEnv(process.env);
+    execEnv.BACKUP_ENV_FILE = BACKUP_ENV_PATH;
+    execEnv.SYNCNO_DB = DB_SRC;
+    execEnv.SYNCNO_ATTACHMENTS = ATTACH_DIR;
+    execEnv.SYNCNO_ROOT = existsSync(join(APP_ROOT, '.env')) ? APP_ROOT : SYNCNO_ROOT;
+    execEnv.BACKUP_STAGE_DIR = stageDir;
+
+    mkdirSync(dirname(BACKUP_LOG), { recursive: true });
+    appendFileSync(BACKUP_LOG, `\n[${new Date().toISOString()}] starting backup\n`);
+    const logFd = openSync(BACKUP_LOG, 'a');
+    const child = spawn('bash', [BACKUP_SCRIPT], {
+      env: execEnv,
+      detached: true,
+      stdio: ['ignore', logFd, logFd],
+    });
+    backupChild = child;
+    child.once('exit', () => {
+      if (backupChild === child) backupChild = null;
+    });
+    const earlyExit = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), 1500);
+      child.once('error', (err) => {
+        clearTimeout(timer);
+        resolve(err);
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+    closeSync(logFd);
+    if (earlyExit instanceof Error) {
+      return res.json({ ok: false, error: earlyExit.message, output: tailBackupLog() });
+    }
+    if (earlyExit === 0) {
+      return res.json({ ok: true, message: 'Backup finished.', output: tailBackupLog() });
+    }
+    if (earlyExit !== null) {
+      return res.json({
+        ok: false,
+        error: `Backup exited ${earlyExit}`,
+        output: tailBackupLog(),
+      });
+    }
+    child.unref();
+    res.json({
+      ok: true,
+      message: 'Backup started. It keeps running in this container. Progress is in data/backup.log next to the database.',
+    });
   } catch (e) {
-    res.status(500).json({ ok: false, error: e.message });
+    res.json({ ok: false, error: e.message, output: tailBackupLog() });
   }
 });
 
 // POST /api/backup-settings/enable-timer
+// There is no systemd in the backend container. The daily host timer is a
+// separate setup; this button cannot enable it from inside the container.
 router.post('/enable-timer', requireAdmin, async (req, res) => {
   if (isDemo()) return demoNoop(req, res);
-  try {
-    await execFileP('systemctl', ['enable', '--now', 'syncno-backup.timer'], { timeout: 10000 });
-    res.json({ ok: true });
-  } catch (e) {
-    res.status(500).json({ ok: false, error: e.message });
-  }
+  res.json({
+    ok: false,
+    error: 'This backend runs in a container, so there is no systemd timer to enable. Use Run backup now.',
+  });
 });
 
-// GET /api/backup-settings/status — timer + last backup
+// GET /api/backup-settings/status — no systemd timer inside the container.
 router.get('/status', requireAdmin, async (req, res) => {
   if (isDemo()) return res.json({ timerEnabled: false, timerActive: false, nextRun: null, demo: true });
-  try {
-    const timer = await execFileP('systemctl', ['is-enabled', 'syncno-backup.timer'], { timeout: 5000 }).then(r => r.stdout.trim()).catch(() => 'unknown');
-    const active = await execFileP('systemctl', ['is-active', 'syncno-backup.timer'], { timeout: 5000 }).then(r => r.stdout.trim()).catch(() => 'unknown');
-    const next = await execFileP('systemctl', ['list-timers', 'syncno-backup.timer', '--no-pager', '--output=json'], { timeout: 5000 }).then(r => JSON.parse(r.stdout)).catch(() => null);
-    res.json({
-      timerEnabled: timer === 'enabled',
-      timerActive: active === 'active',
-      nextRun: next?.[0]?.next_at || null,
-    });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
+  res.json({ timerEnabled: false, timerActive: false, nextRun: null });
 });
 
 // ─── Download endpoints ──────────────────────────────────────────────────────

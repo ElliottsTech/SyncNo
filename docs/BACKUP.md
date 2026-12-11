@@ -152,6 +152,9 @@ diff <(sqlite3 /root/SyncNo/backend/data/syncro.db "SELECT count(*) FROM custome
 
 ## Troubleshooting
 
+**Settings → Backup → Run backup now**
+The button runs `backend/scripts/backup.sh` in the backend process. The backend container has no systemd, so the button does not call `systemctl`. Save the restic repository and password first. Progress is appended to `data/backup.log` next to the database.
+
 **`backup.sh` fails with "snapshot integrity_check failed"**
 DB is corrupt on the host. Stop backend, run `sqlite3 syncro.db ".recover" > recovered.sql`, rebuild DB from recovered SQL. Then re-run backup.
 
