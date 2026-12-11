@@ -47,8 +47,9 @@ RUN node -e "import('puppeteer').then(p=>p.default.executablePath()).then(p=>con
 # release download stalled on the production host.
 # Not RCLONE_VERSION: rclone treats that environment name as its --version flag.
 ARG RCLONE_RELEASE=1.76.1
-RUN apt-get update && apt-get install -y --no-install-recommends sqlite3 restic \
-    && wget -q --timeout=60 --tries=3 "https://downloads.rclone.org/v${RCLONE_RELEASE}/rclone-v${RCLONE_RELEASE}-linux-amd64.zip" \
+RUN echo 'Acquire::ForceIPv4 "true"; Acquire::http::Timeout "20"; Acquire::Retries "2";' > /etc/apt/apt.conf.d/99net \
+    && apt-get update && apt-get install -y --no-install-recommends sqlite3 restic \
+    && wget -4 -q --timeout=60 --tries=3 "https://downloads.rclone.org/v${RCLONE_RELEASE}/rclone-v${RCLONE_RELEASE}-linux-amd64.zip" \
     && unzip -q "rclone-v${RCLONE_RELEASE}-linux-amd64.zip" \
     && cp "rclone-v${RCLONE_RELEASE}-linux-amd64/rclone" /usr/local/bin/rclone \
     && chmod 755 /usr/local/bin/rclone \
