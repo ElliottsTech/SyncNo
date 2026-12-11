@@ -101,8 +101,18 @@ fi
 # shellcheck disable=SC1090
 source "$ENV_FILE"
 
-: "${RESTIC_REPOSITORY:?RESTIC_REPOSITORY not set in $ENV_FILE}"
-: "${RESTIC_PASSWORD_FILE:?RESTIC_PASSWORD_FILE not set in $ENV_FILE}"
+if [[ -z "${RESTIC_REPOSITORY:-}" ]]; then
+  echo "ERROR: RESTIC_REPOSITORY not set in $ENV_FILE" >&2
+  exit 2
+fi
+if [[ -z "${RESTIC_PASSWORD_FILE:-}" && -z "${RESTIC_PASSWORD:-}" ]]; then
+  echo "ERROR: set RESTIC_PASSWORD or RESTIC_PASSWORD_FILE in $ENV_FILE" >&2
+  exit 2
+fi
+if [[ -n "${RESTIC_PASSWORD_FILE:-}" && ! -f "$RESTIC_PASSWORD_FILE" && -z "${RESTIC_PASSWORD:-}" ]]; then
+  echo "ERROR: password file $RESTIC_PASSWORD_FILE is missing. Save a restic password under Settings → Backup." >&2
+  exit 2
+fi
 
 STAGE_DIR="${BACKUP_STAGE_DIR:-/mnt/backup-stage}"
 DB_SRC="${SYNCNO_DB:-/root/SyncNo/backend/data/syncro.db}"
@@ -180,7 +190,13 @@ for f in "$ENV_ROOT/.env" \
   [[ -f "$f" ]] && ENV_FILES+=("$f")
 done
 
-BACKUP_TARGETS=("$SNAP" "$ATTACH_DIR" "${ENV_FILES[@]}")
+BACKUP_TARGETS=("$SNAP")
+if [[ -d "$ATTACH_DIR" ]]; then
+  BACKUP_TARGETS+=("$ATTACH_DIR")
+else
+  log "WARN: attachments dir $ATTACH_DIR missing — snapshotting the database only"
+fi
+BACKUP_TARGETS+=("${ENV_FILES[@]}")
 
 log "restic backup -> $RESTIC_REPOSITORY"
 restic backup \
